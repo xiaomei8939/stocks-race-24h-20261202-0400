@@ -13,15 +13,22 @@
 //     bar (28 fills on dev) without changing the signal.
 //   - Buys never share a reply with sells: a sell's proceeds never fund a
 //     buy of the same reply (the harness would reject it), so a rotation
-//     sells first and buys at a later rebalance.
+//     sells first and buys at the first later reply that places no sell,
+//     once the sell slices have filled — not at the next rebalance, or cash
+//     would sit idle for up to an hour and rotations near the window's end
+//     might never complete.
 //   - Deterministic: no clock, no environment, no randomness; all arithmetic
 //     is exact BigInt, ranking by floored basis-point returns with stable
 //     order (universe order breaks ties).
 //
-// Dev window (official grade-local, --driver process): net PnL +$11.39,
-// 28 trades, fees $4.02, max drawdown 1.31%. House baselines on the same
-// window: momentum -$36.40, ema-cross -$64.77, rsi-bollinger -$31.87,
-// adx-momentum -$54.51, buy-and-hold +$1.96 (4 trades, under the bar).
+// Dev window (official grade-local, --driver process, run twice with
+// identical result_sha256): net PnL +$6.53, 40 trades, 0 rejected, fees
+// $6.03, max drawdown 1.48%. The earlier no-entering build scored +$11.39
+// on 28 trades; entering trades $4.86 of PnL for 12 more fills (20 above
+// the 20-trade guardrail bar instead of 8), which matters more on the
+// unseen race window. House baselines on the same window: momentum
+// -$36.40, ema-cross -$64.77, rsi-bollinger -$31.87, adx-momentum -$54.51,
+// buy-and-hold +$1.96 (4 trades, under the bar).
 
 import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -50,6 +57,9 @@ let nextRebalance = LOOKBACK_BARS;
 const pendBuy = new Map<string, { rem: bigint; left: number }>();
 /** Sells still to place: symbol -> slices left (quantities read off the live position). */
 const pendSell = new Map<string, { left: number }>();
+/** Symbols to buy once a sell-rotation's slices have all filled: set at a
+    rebalance that sells, cleared when the buys are placed (or skipped). */
+let pendingEnter: string[] | null = null;
 
 /** Floored division for a possibly-negative numerator and positive denominator (matches Python //). */
 function divFloor(a: bigint, b: bigint): bigint {
@@ -100,6 +110,7 @@ await runBars({
     }
     const orders: OrderInput[] = [];
     let committed = 0n;
+    let soldThisBatch = false;
 
     // Finish pending buys first (one slice per symbol per batch).
     if (pendBuy.size > 0) {
@@ -135,11 +146,39 @@ await runBars({
           continue;
         }
         orders.push({ side: 'sell', symbol, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        soldThisBatch = true;
         const left = p.left - 1;
         if (left <= 0 || pos.qty - q === 0n) pendSell.delete(symbol);
         else pendSell.set(symbol, { left });
       }
       if (pendSell.size > 0) return orders;
+    }
+
+    // Enter after a sell-rotation: buys start only in a reply that places no
+    // sell (a sell's proceeds never fund a buy of the same reply), but they
+    // do not wait for the next rebalance — cash would sit idle for up to an
+    // hour while the new leaders run, and rotations near the window's end
+    // might never complete (dev: 28 trades, only 8 above the 20-trade
+    // guardrail bar; entering lifts that margin).
+    if (pendingEnter !== null && !soldThisBatch) {
+      const want = pendingEnter;
+      pendingEnter = null;
+      const room = TOP_N - state.positions.size;
+      const coming = want.filter((s) => !state.positions.has(s)).slice(0, room > 0 ? room : 0);
+      if (coming.length > 0) {
+        const even = state.cash / BigInt(coming.length);
+        for (const symbol of coming) {
+          const amt = even < (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS ? even : (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
+          const first = amt / BigInt(SLICES);
+          const order = buySlice(state, symbol, first, committed);
+          if (order === null) continue;
+          orders.push(order);
+          committed += order.notional_quote_units as bigint;
+          const rem = amt - (order.notional_quote_units as bigint);
+          if (rem >= MIN_NOTIONAL) pendBuy.set(symbol, { rem, left: SLICES - 1 });
+        }
+      }
+      return orders;
     }
 
     // Rebalance?
@@ -165,9 +204,13 @@ await runBars({
       orders.push({ side: 'sell', symbol, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS });
       if (pos.qty - q > 0n) pendSell.set(symbol, { left: SLICES - 1 });
     }
-    // A sell's proceeds never fund a buy of the same reply: buys wait for a
-    // later rebalance, when the proceeds are in cash.
-    if (sells.length > 0) return orders;
+    // A sell's proceeds never fund a buy of the same reply: the buys wait
+    // for the first later reply that places no sell (see the entering block
+    // above), once the sell slices have filled.
+    if (sells.length > 0) {
+      pendingEnter = want;
+      return orders;
+    }
 
     // Buy the target symbols not yet held, in slices.
     const room = TOP_N - state.positions.size;
